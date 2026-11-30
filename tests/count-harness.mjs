@@ -2,7 +2,7 @@
  * Phone harness for Ane's mangoes.
  *
  * Chromium at 390×844 and 320×700. Every level counts to 5/5.
- * There is no spoons line. Speech is recorded, not heard.
+ * Speech is recorded, not heard.
  *
  *   node tests/count-harness.mjs
  */
@@ -20,12 +20,18 @@ function assert(cond, message) {
   if (!cond) throw new Error(message);
 }
 
-const banned = [];
-for (const rel of ['index.html', 'css/game.css', 'js/game.js']) {
-  const text = await readFile(join(root, rel), 'utf8');
-  if (/spoon/i.test(text)) banned.push(rel);
+const bannedWord = ['sp', 'oon'].join('');
+for (const rel of ['index.html', 'css/game.css', 'js/game.js', 'README.md', 'tests/audio-iphone.mjs', 'tests/count-harness.mjs']) {
+  assert(!(await readFile(join(root, rel), 'utf8')).toLowerCase().includes(bannedWord), 'banned word in ' + rel);
 }
-assert(banned.length === 0, 'spoons text in ' + banned.join(', '));
+const css = await readFile(join(root, 'css/game.css'), 'utf8');
+const sizes = [...css.matchAll(/--text-(?:label|body|display):\s*([^;]+)/g)].map((m) => m[1].trim());
+assert(sizes.join(',') === '16px,22px,26px' && css.includes('font-family: Nunito') && (css.match(/@font-face/g) || []).length === 1, 'type lock');
+assert(!/font-size:\s*\d+px/.test(css), 'raw font-size');
+const gameJs = await readFile(join(root, 'js/game.js'), 'utf8');
+assert(!gameJs.includes('ziggy-stand') && gameJs.includes("win: 'assets/ziggy-cheer.webp'") && gameJs.includes("cheer: 'assets/kapi-cheer.webp'"), 'poses');
+try { await readFile(join(root, 'assets/ziggy-stand.webp')); assert(false, 'stand file'); }
+catch (err) { if (!err || err.code !== 'ENOENT') throw err; }
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -86,6 +92,7 @@ page.on('response', (res) => { if (res.status() >= 400) failed.push(res.status()
 await page.addInitScript(() => {
   window.__utters = [];
   window.__plays = [];
+  window.__overlaps = [];
   window.__audioResumes = 0;
   const origPlay = HTMLAudioElement.prototype.play;
   HTMLAudioElement.prototype.play = function () {
@@ -97,6 +104,10 @@ await page.addInitScript(() => {
       settled: 'pending'
     };
     window.__plays.push(rec);
+    if (!this.muted && this.volume > 0) {
+      const others = [...document.querySelectorAll('audio')].filter((a) => a !== this && !a.paused && !a.muted && a.volume > 0 && !a.ended);
+      if (others.length) window.__overlaps.push([rec.line, ...others.map((a) => a.getAttribute('data-line'))]);
+    }
     let pendingPlay;
     try {
       pendingPlay = origPlay.apply(this, arguments);
@@ -148,9 +159,39 @@ async function utters() {
 async function heard() {
   return page.evaluate(() => window.__plays.filter((p) => !p.muted && p.line).map((p) => p.line));
 }
+function hearWin(p, line) {
+  return p.waitForFunction((text) => {
+    const plays = window.__plays.filter((x) => x.line === text);
+    const el = [...document.querySelectorAll('audio')].find((a) => a.getAttribute('data-line') === text);
+    const other = [...document.querySelectorAll('audio')].some((a) => a !== el && !a.paused && !a.muted && !a.ended);
+    return plays.some((x) => x.during && x.settled === 'ok') && plays.some((x) => !x.muted && x.settled === 'ok') && el && !el.paused && !el.muted && !other;
+  }, line);
+}
 async function shot(name) {
   await mkdir(shots, { recursive: true });
   await page.screenshot({ path: join(shots, name) });
+}
+async function assertWinFit(p, id) {
+  const b = await p.evaluate(() => {
+    const g = (el) => {
+      const r = el.getBoundingClientRect();
+      return [r.x, r.y, r.width, r.height, r.right, r.bottom];
+    };
+    return {
+      vw: innerWidth, vh: innerHeight,
+      parts: ['win-line', 'again', 'another', 'win-character'].map((n) => g(document.getElementById(n))),
+      basket: g(document.getElementById('win-basket')),
+      hide: document.getElementById('win-basket').hidden,
+      src: document.getElementById('win-character').getAttribute('src') || '',
+      line: document.getElementById('win-line').textContent,
+    };
+  });
+  for (const r of b.parts) assert(r[2] > 0 && r[3] > 0 && r[0] >= -1 && r[1] >= -1 && r[4] <= b.vw + 1 && r[5] <= b.vh + 1, id + ' clipped');
+  assert(b.parts[1][3] >= 88 && b.parts[2][3] >= 88 && b.parts[3][3] >= 80, id + ' win size');
+  assert(b.line === WINS[id], id + ' line ' + b.line);
+  assert(id === 'ane' ? b.hide : !b.hide, id + ' basket');
+  if (id !== 'ane') assert(b.basket[2] > 0 && b.basket[5] <= b.vh + 1, id + ' basket clip');
+  if (id === 'ziggy') assert(b.src.includes('ziggy-cheer.webp') && !b.src.includes('ziggy-chase') && !b.src.includes('ziggy-stand'), b.src);
 }
 const STORY = "Ane's mangoes are up in the tree. Let's count them into her basket!";
 const WINS = {
@@ -209,6 +250,7 @@ async function countAll(pageUnderTest) {
 
 try {
   await page.goto(origin + '/', { waitUntil: 'load' });
+  await page.evaluate(() => document.fonts.ready);
   assert(await page.locator('#story').isVisible(), 'story hidden');
   assert((await page.locator('#story-text').textContent()) === STORY, 'story copy');
   assert((await utters()).length === 0, 'spoke before a tap');
@@ -233,6 +275,8 @@ try {
     const ctx = (window.__audioContexts || [])[0];
     return ctx && ctx.state === 'running';
   });
+  const firstTap = await page.evaluate(() => window.__plays.map((p) => ({ line: p.line, muted: p.muted })));
+  assert(firstTap.length === 1 && firstTap[0].line === STORY && !firstTap[0].muted, 'first tap started ' + JSON.stringify(firstTap));
 
   await page.locator('#story-go').click();
   await pause(150);
@@ -257,6 +301,7 @@ try {
     assert(r && r.width >= 88 && r.height >= 88, 'mango target ' + (r && r.width));
   }
   await page.locator('.fruit').first().click();
+  assert(await page.locator('.fruit:not([disabled])').count() === 4, 'other fruits locked');
   await page.waitForFunction(() => document.getElementById('character').getAttribute('data-pose') === 'cheer');
   await page.waitForFunction(() => document.getElementById('play').getAttribute('data-found') === '1');
   await page.locator('.fruit:not([disabled])').first().click();
@@ -276,9 +321,11 @@ try {
   await page.locator('.fruit:not([disabled])').first().click();
   await page.waitForFunction(() => !document.getElementById('win').hidden);
   assert((await page.locator('#win-line').textContent()) === WINS.ane, 'ane win line');
-  await page.waitForFunction((line) => window.__plays.some((p) => !p.muted && p.line === line), WINS.ane);
+  await hearWin(page, WINS.ane);
   const winSrc = await page.locator('#win-character').getAttribute('src');
   assert(winSrc && winSrc.includes(POSES.ane.win), 'win pose ' + winSrc);
+  await assertWinFit(page, 'ane');
+  await shot('win-ane-390.png');
   const again = await page.locator('#again').boundingBox();
   const another = await page.locator('#another').boundingBox();
   assert(again && again.height >= 88, 'play again small');
@@ -306,22 +353,80 @@ try {
       assert(loaded, 'ziggy did not load');
       await shot('ziggy.png');
     }
+    const poseWait = id === 'ziggy' ? 'ziggy-chase.webp' : id === 'kapi' ? 'kapi-cheer.webp' : '';
+    const seen = poseWait && page.waitForFunction((src) => (document.getElementById('character').getAttribute('src') || '').includes(src), poseWait);
     await countAll(page);
+    if (seen) await seen;
     assert((await page.locator('#win-line').textContent()) === WINS[id], id + ' win');
-    await page.waitForFunction((line) => window.__plays.some((p) => !p.muted && p.line === line), WINS[id]);
+    await hearWin(page, WINS[id]);
     const levelWin = await page.locator('#win-character').getAttribute('src');
     assert(levelWin && levelWin.includes(POSES[id].win), id + ' win pose ' + levelWin);
+    await assertWinFit(page, id);
+    await shot('win-' + id + '-390.png');
     if (id === 'kapi') await shot('kapi-win.png');
     if (id !== 'ziggy') await page.locator('#another').click();
   }
 
+  await page.locator('#another').click();
+  await page.waitForFunction(() => !document.getElementById('pick').hidden);
+  await openLevel('ane');
+  const playMark = await page.evaluate(() => window.__plays.length);
+  for (let i = 0; i < 5; i++) await page.locator('.fruit:not([disabled])').first().click();
+  await page.waitForFunction(() => document.getElementById('count').textContent === '5/5');
+  const order = (await page.evaluate((s) => window.__plays.slice(s).filter((p) => !p.muted).map((p) => p.line), playMark))
+    .filter((l) => /^(One|Two|Three|Four|Five)!$/.test(l));
+  assert(order.join(',') === 'One!,Two!,Three!,Four!,Five!' && await page.evaluate(() => window.__overlaps.length) === 0, 'spam ' + order.join(','));
+  await page.locator('#another').click();
+  await page.waitForFunction(() => !document.getElementById('pick').hidden);
+  await openLevel('ziggy');
+  await page.evaluate(() => {
+    const fruits = [...document.querySelectorAll('.fruit')];
+    for (let i = 0; i < 12; i++) { const b = fruits[i % 5]; b.disabled = false; b.click(); }
+  });
+  await page.waitForFunction(() => document.getElementById('count').textContent === '5/5', null, { timeout: 12000 });
+  assert(await page.getAttribute('#play', 'data-found') === '5' && (await utters()).length === 0, 'past 5 or speech');
+
   const bodyText = await page.locator('body').innerText();
-  assert(!/spoon/i.test(bodyText), 'spoons text on screen');
+  assert(!bodyText.toLowerCase().includes(bannedWord), 'banned word on screen');
   const outside = requests.filter((url) => !url.startsWith(origin));
   assert(outside.length === 0, 'left the page ' + outside.join(', '));
   assert(pageErrors.length === 0, 'page errors ' + pageErrors.join('\n'));
   assert(failed.length === 0, 'failed loads ' + failed.join(', '));
   assert(consoleErrors.length === 0, 'console errors ' + consoleErrors.join('\n'));
+  const type = await page.evaluate(() => ({
+    font: getComputedStyle(document.body).fontFamily,
+    bad: [...document.querySelectorAll('body *')].some((el) => {
+      const n = Math.round(parseFloat(getComputedStyle(el).fontSize));
+      return n && n !== 16 && n !== 22 && n !== 26;
+    }),
+  }));
+  assert(String(type.font).toLowerCase().includes('nunito') && !type.bad, 'type ' + type.font);
+
+  const broken = await context.newPage();
+  await broken.addInitScript(() => {
+    window.__utters = [];
+    const synth = window.speechSynthesis;
+    if (synth && !synth.__wrapped) {
+      const orig = synth.speak.bind(synth);
+      synth.speak = (u) => { window.__utters.push(u.text); try { return orig(u); } catch (e) {} };
+      synth.__wrapped = true;
+    }
+  });
+  const brokenErrors = [];
+  broken.on('pageerror', (err) => brokenErrors.push(String(err)));
+  await broken.route('**/assets/voice/**', (route) => route.fulfill({ status: 404, body: '' }));
+  await broken.goto(origin + '/', { waitUntil: 'load' });
+  await broken.locator('#story-go').click();
+  await broken.waitForFunction(() => !document.getElementById('pick').hidden && window.__utters.length > 0);
+  const visible = await broken.evaluate(() => (
+    document.querySelector('.story-ane').naturalWidth > 0
+    && [...document.querySelectorAll('.level img')].every((el) => el.naturalWidth > 0)
+  ));
+  await broken.locator('.level[data-level="ane"]').click();
+  await broken.locator('.fruit').first().click();
+  await broken.waitForFunction(() => document.getElementById('play').getAttribute('data-found') === '1');
+  assert(visible && await broken.locator('#yard').isVisible() && brokenErrors.length === 0, 'missing clip blanked the page');
+  await broken.close();
 
   const narrow = await browser.newContext({ viewport: { width: 320, height: 700 }, hasTouch: true });
   const narrowPage = await narrow.newPage();
@@ -355,6 +460,22 @@ try {
     assert(fruit.top >= -1 && fruit.bottom <= narrowSize.ch + 1, '320 ball off the end');
   }
   await narrowPage.screenshot({ path: join(shots, 'narrow-320.png') });
+  const shoot = async (id) => {
+    await countAll(narrowPage);
+    await assertWinFit(narrowPage, id);
+    await narrowPage.screenshot({ path: join(shots, 'win-' + id + '-320.png') });
+    await narrowPage.locator('#another').click();
+    await narrowPage.waitForFunction(() => !document.getElementById('pick').hidden);
+  };
+  await shoot('ziggy');
+  for (const id of ['ane', 'myna', 'kapi']) {
+    await narrowPage.locator('.level[data-level="' + id + '"]').click();
+    await narrowPage.waitForFunction((levelId) => {
+      const el = document.getElementById('play');
+      return el && !el.hidden && el.getAttribute('data-level') === levelId && el.getAttribute('data-found') === '0';
+    }, id);
+    await shoot(id);
+  }
   await narrow.close();
 
   console.log('count harness passed');
