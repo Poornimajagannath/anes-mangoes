@@ -27,7 +27,7 @@
       id: 'kapi', name: 'Kapi', kind: 'banana', plural: 'bananas', label: 'Banana',
       where: 'tree',
       idle: 'assets/kapi-idle.webp',
-      cheer: 'assets/kapi-idle.webp',
+      cheer: 'assets/kapi-cheer.webp',
       win: 'assets/kapi-cheer.webp'
     },
     ziggy: {
@@ -65,6 +65,7 @@
   var round = 0;
   var pending = [];
   var busy = false;
+  var hopping = false;
   var winTimer = 0;
 
   function prepareVoice() {
@@ -100,6 +101,8 @@
 
   function speakFallback(text) {
     if (!started || !text) return;
+    var el = clips[text];
+    if (el && el.getAttribute('data-broken') !== '1') return;
     var synth = window.speechSynthesis;
     if (!synth) return;
     try {
@@ -122,16 +125,26 @@
     var pendingPlay;
     try { pendingPlay = el.play(); }
     catch (e) {
+      el.setAttribute('data-broken', '1');
       speakFallback(text);
       return;
     }
     if (pendingPlay && pendingPlay.catch) {
       pendingPlay.catch(function (err) {
-        if (err && err.name === 'AbortError') return;
+        if (!err || err.name === 'AbortError' || err.name === 'NotAllowedError') return;
         el.setAttribute('data-broken', '1');
         speakFallback(text);
       });
     }
+  }
+
+  function stopOthers(text) {
+    Object.keys(clips).forEach(function (key) {
+      if (key === text) return;
+      var other = clips[key];
+      if (other.__held || other.paused) return;
+      try { other.pause(); } catch (e) {}
+    });
   }
 
   function say(text) {
@@ -141,44 +154,93 @@
       speakFallback(text);
       return;
     }
-    Object.keys(clips).forEach(function (key) {
-      if (key === text) return;
-      var other = clips[key];
-      if (!other.paused) {
-        try { other.pause(); } catch (e) {}
-      }
-    });
+    el.__live = true;
+    el.__held = false;
+    el.loop = false;
+    stopOthers(text);
     try { el.currentTime = 0; } catch (e2) {}
     el.muted = false;
     el.volume = 1;
     watchPlay(el, text);
   }
 
-  // iOS only allows playback that begins inside the tap. Every clip is play()'d
-  // here; the line we want is audible and the rest are silent unlocks.
-  function beginVoice(text) {
-    setPlaybackSession();
-    Object.keys(clips).forEach(function (key) {
-      var el = clips[key];
-      var hear = key === text;
-      el.muted = !hear;
-      el.volume = 1;
-      try { el.currentTime = 0; } catch (e) {}
-      if (hear) {
-        if (el.getAttribute('data-broken') === '1') speakFallback(key);
-        else watchPlay(el, key);
+  function armClip(text, hold) {
+    var el = clips[text];
+    if (!el || el.__primed || el.getAttribute('data-broken') === '1') return;
+    el.__primed = true;
+    el.__held = !!hold;
+    el.__gen = (el.__gen || 0) + 1;
+    var gen = el.__gen;
+    el.loop = !!hold;
+    el.muted = true;
+    el.volume = 1;
+    if (hold) { try { el.currentTime = 0; } catch (e) {} }
+    var pendingPlay;
+    try { pendingPlay = el.play(); }
+    catch (e2) {
+      if (hold && el.__gen === gen) { el.__held = false; el.loop = false; el.muted = false; }
+      return;
+    }
+    var finish = function (failed) {
+      if (el.__gen !== gen || el.__live) return;
+      if (hold) {
+        if (!failed) return;
+        el.__held = false; el.loop = false; el.muted = false;
         return;
       }
-      var pendingPlay;
-      try { pendingPlay = el.play(); } catch (e2) { return; }
-      if (pendingPlay && pendingPlay.then) {
-        pendingPlay.then(function () {
-          try { el.pause(); el.currentTime = 0; } catch (e3) {}
-          el.muted = false;
-        }).catch(function () { el.muted = false; });
-      }
+      try { el.pause(); } catch (e3) {}
+      try { el.currentTime = 0; } catch (e4) {}
+      el.muted = false;
+    };
+    if (pendingPlay && pendingPlay.then) pendingPlay.then(function () { finish(false); }, function () { finish(true); });
+    else finish(false);
+  }
+
+  function winLine() {
+    return 'Five ' + level.plural + '! Shabhash!';
+  }
+
+  function beginVoice(text) {
+    setPlaybackSession();
+    var el = clips[text];
+    if (!el || el.getAttribute('data-broken') === '1') {
+      speakFallback(text);
+      return;
+    }
+    el.__live = true;
+    el.__primed = true;
+    el.muted = false;
+    el.volume = 1;
+    try { el.currentTime = 0; } catch (e) {}
+    watchPlay(el, text);
+  }
+
+  function stopClips() {
+    Object.keys(clips).forEach(function (key) {
+      var el = clips[key];
+      el.__gen = (el.__gen || 0) + 1;
+      el.__live = false;
+      el.__held = false;
+      el.__primed = false;
+      el.loop = false;
+      try { el.pause(); } catch (e) {}
+      el.muted = false;
     });
-    if (!clips[text]) speakFallback(text);
+    try {
+      if (window.speechSynthesis && (speechSynthesis.speaking || speechSynthesis.pending)) {
+        speechSynthesis.cancel();
+      }
+    } catch (e2) {}
+  }
+
+  function haltRound() {
+    round += 1;
+    clearTimeout(winTimer);
+    winTimer = 0;
+    pending = [];
+    busy = false;
+    hopping = false;
+    stopClips();
   }
 
   function playSilence() {
@@ -433,7 +495,7 @@
   }
 
   function showWin() {
-    var line = 'Five ' + level.plural + '! Shabhash!';
+    var line = winLine();
     document.getElementById('win-line').textContent = line;
     var img = document.getElementById('win-character');
     img.src = level.win;
@@ -456,8 +518,15 @@
   }
 
   function drain() {
+    if (found >= 5) {
+      pending = [];
+      busy = false;
+      hopping = false;
+      return;
+    }
     if (busy || !pending.length) return;
     busy = true;
+    hopping = true;
     var token = round;
     var btn = pending.shift();
     setPose(level.chase ? 'chase' : 'cheer');
@@ -465,7 +534,11 @@
       if (token !== round) return;
       return hop(btn);
     }).then(function () {
-      if (token !== round) return;
+      if (token !== round || found >= 5) {
+        hopping = false;
+        return;
+      }
+      hopping = false;
       found += 1;
       paintCount();
       document.getElementById('basket').innerHTML = basketMarkup(level.kind, found);
@@ -473,29 +546,27 @@
       pop();
       if (level.chase) setPose('cheer');
       say(WORDS[found - 1]);
-      if (found >= 5) return wait(280).then(function () { if (token === round) showWin(); });
+      if (found >= 5) {
+        pending = [];
+        var fruits = document.querySelectorAll('.fruit');
+        for (var i = 0; i < fruits.length; i++) fruits[i].disabled = true;
+        return wait(280).then(function () { if (token === round) showWin(); });
+      }
       return returnHero().then(function () { if (token === round) setPose('idle'); });
     }).then(function () {
+      if (token !== round) return;
       busy = false;
-      if (token === round) drain();
+      drain();
     }, function () {
+      if (token !== round) return;
+      hopping = false;
       busy = false;
+      drain();
     });
   }
 
   function startLevel(id) {
-    round += 1;
-    clearTimeout(winTimer);
-    Object.keys(clips).forEach(function (key) {
-      try { if (!clips[key].paused) clips[key].pause(); } catch (e) {}
-    });
-    try {
-      if (window.speechSynthesis && (speechSynthesis.speaking || speechSynthesis.pending)) {
-        speechSynthesis.cancel();
-      }
-    } catch (e2) {}
-    pending = [];
-    busy = false;
+    haltRound();
     found = 0;
     level = LEVELS[id] || LEVELS.ane;
     var play = document.getElementById('play');
@@ -535,14 +606,12 @@
   document.getElementById('back').addEventListener('click', function () {
     unlock();
     if (screenId === 'pick') {
+      stopClips();
       show('story');
       return;
     }
-    round += 1;
-    clearTimeout(winTimer);
-    pending = [];
-    busy = false;
     var fromWin = screenId === 'win';
+    haltRound();
     show('pick');
     if (fromWin) say(WHO);
   });
@@ -552,8 +621,7 @@
   });
   document.getElementById('another').addEventListener('click', function () {
     unlock();
-    round += 1;
-    clearTimeout(winTimer);
+    haltRound();
     show('pick');
     say(WHO);
   });
@@ -563,12 +631,20 @@
     unlock();
     startLevel(btn.getAttribute('data-level'));
   });
+  function queued() {
+    return found + pending.length + (hopping ? 1 : 0);
+  }
+
   document.getElementById('objects').addEventListener('click', function (e) {
     var btn = e.target.closest('.fruit');
     if (!btn || btn.disabled) return;
+    if (queued() >= 5) return;
     unlock();
+    var next = queued() + 1;
     btn.disabled = true;
     pending.push(btn);
+    armClip(WORDS[next - 1], false);
+    if (next >= 5) armClip(winLine(), true);
     drain();
   });
 
